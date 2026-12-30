@@ -20,6 +20,11 @@ from utils.visualization import visualizer
 from utils.metrics import image_level_metrics, pixel_level_metrics
 from scipy.ndimage import gaussian_filter
 import timeit
+from itertools import islice
+
+reps = 1000
+
+
 
 def setup_seed(seed):
     torch.manual_seed(seed)
@@ -118,7 +123,7 @@ def test(args):
 
     # first - warmup
     norm_num,anom_num = 0,0
-    for idx, items in enumerate(tqdm(test_dataloader)):
+    for i idx, items in enumerate(tqdm(islice(test_dataloader, reps), total=reps)):
         image = items['img'].to(device)
         cls_name = items['cls_name']
         cls_id = items['cls_id']
@@ -206,13 +211,11 @@ def test(args):
         if args.visulize_bool:
             visualizer(items['img_path'][0], gt_mask,anomaly_map.detach().cpu().numpy(),save_dir=os.path.join(args.save_path, 'visualization', dataset_name), img_size=args.image_size,data_dir = dataset_dir)
 
-        if idx >= 1000:
-            break
-            
+
     # next - real
     total_time = 0
     norm_num,anom_num = 0,0
-    for idx, items in enumerate(tqdm(test_dataloader)):
+    for idx, items in enumerate(tqdm(islice(test_dataloader, reps), total=reps)):
         image = items['img'].to(device)
         cls_name = items['cls_name']
         cls_id = items['cls_id']
@@ -305,8 +308,7 @@ def test(args):
         if args.visulize_bool:
             visualizer(items['img_path'][0], gt_mask,anomaly_map.detach().cpu().numpy(),save_dir=os.path.join(args.save_path, 'visualization', dataset_name), img_size=args.image_size,data_dir = dataset_dir)
 
-        if idx >= 1000:
-            break
+
 
     # * 1000 to get ms
     ms = total_time * 1000 / reps

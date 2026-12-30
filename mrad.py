@@ -40,7 +40,7 @@ def build_cache_model(load_cache = False,  clip_model = None, train_loader_cache
         torch.save(cache_dict, cache_dir)
 
     else:
-        cache_dict = torch.load(cache_dir)
+        cache_dict = torch.load(cache_dir, map_location=device)
         cache_keys = cache_dict["keys"].to(device)
         cache_values = cache_dict["values"].to(device)
     return cache_keys, cache_values
@@ -103,7 +103,7 @@ def build_patch_cache_model(load_cache = False,  clip_model = None, train_loader
         torch.save(cache_dict, cache_dir)
 
     else:
-        cache_dict = torch.load(cache_dir)
+        cache_dict = torch.load(cache_dir, map_location=device)
         cache_keys = cache_dict["keys"].to(device)
         cache_values = cache_dict["values"].to(device)
     return cache_keys, cache_values

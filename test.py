@@ -21,6 +21,8 @@ from utils.metrics import image_level_metrics, pixel_level_metrics
 from scipy.ndimage import gaussian_filter
 import timeit
 from itertools import islice
+import gc
+import csv
 
 reps = 1000
 
@@ -95,7 +97,8 @@ def test(args):
 
     # Only mrad-clip and mrad-ft need to load weights
     if model_type in ['mrad-clip', 'mrad-ft']:
-        checkpoint = torch.load(args.checkpoint_path)
+        # [CHANGED - MEMORY]  map_location="cpu" so a GPU-saved checkpoint is not left on the GPU
+        checkpoint = torch.load(args.checkpoint_path, map_location="cpu")
         image_proj.load_state_dict(checkpoint["image_proj"])
         image_proj.to(device)
         patch_proj.load_state_dict(checkpoint["patch_proj"])
@@ -118,209 +121,201 @@ def test(args):
 
 
 
-    # SPEED
-    #----------------------------------------------------------------------------------------------------------------------------------------------------------
+    # ################################################################################
+    # ################################################################################
+    @torch.no_grad()
+    def run_iteration(image, gt_mask):
+        image_features, patch_features,all_cls_tokens,patch_projections = model.encode_image(image, features_list,DPAM_layer=24)
+
+        patch_pojection = patch_projections[3]
+        patch_pojection = average_neighbor(patch_pojection)
+        patch_pojection = patch_pojection / patch_pojection.norm(dim=-1, keepdim=True)
+        patch_f_bia = patch_features[3]
+        patch_f_bia = average_neighbor(patch_f_bia)
+        patch_f_bia = patch_f_bia / patch_f_bia.norm(dim=-1, keepdim=True)
+
+        # Decide whether to use projection
+        use_proj = (model_type != 'mrad-tf')
+
+        seg_logit, patch_f_bia, ori_weight, ft_weight = compute_patch_socre(
+            patch_f_bia, cache_keys_patch, cache_values_patch,
+            device=device,
+            proj=patch_proj if use_proj else None,
+            need_mask=False,
+            patch_projection=patch_pojection,
+            gt_mask=gt_mask,   # [CHANGED] was items['img_mask']
+            is_mradft=(model_type != 'mrad-clip'),
+            use_proj=use_proj
+        )
+        seg_similarity_map = AnomalyCLIP_lib.get_similarity_map(seg_logit, args.image_size)
+
+        # CLIP image-text alignment (only needed for mrad-clip)
+        if model_type == 'mrad-clip':
+            bias = prompt_proj(patch_f_bia[:,0,:], patch_f_bia[:,1,:])
+            prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id=None, bias=bias)
+            text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
+            text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+
+        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        cache_logits, _ = compute_socre(
+            image_features, cache_key, cache_value, device,
+            proj=image_proj if use_proj else None,
+            use_proj=use_proj
+        )
+
+        text_probs = cache_logits
+        text_probs = text_probs[:, 1]
+        anomaly_map_list = []
+
+        for idx, patch_feature in enumerate(patch_projections):
+            if idx >= args.feature_map_layer[3]:
+                patch_feature = average_neighbor(patch_feature)
+                patch_feature = patch_feature / patch_feature.norm(dim=-1, keepdim=True)
+
+                if model_type == 'mrad-clip':
+                    # mrad-clip uses CLIP image-text alignment anomaly_map
+                    similarity = AnomalyCLIP_lib.compute_similarity(patch_feature, text_features)
+                    similarity_map = AnomalyCLIP_lib.get_similarity_map(similarity, args.image_size)
+                    anomaly_map1 = (similarity_map[...,1] + 1 - similarity_map[...,0]) / 2.0
+                    anomaly_map_list.append(anomaly_map1)
+                else:
+                    # mrad-ft and mrad-tf use seg_similarity_map
+                    anomaly_map2 = seg_similarity_map[...,1]
+                    anomaly_map_list.append(anomaly_map2)
+
+
+        anomaly_map = torch.stack(anomaly_map_list)#[1 518 518]
+        anomaly_map = torch.stack([torch.from_numpy(gaussian_filter(i, sigma = args.sigma)) for i in anomaly_map.detach().cpu()], dim = 0 )
+        
+        anomaly_map = anomaly_map.sum(dim = 0)
+        map_flat = anomaly_map.flatten()
+        topk_values,_ = torch.topk(map_flat, int(map_flat.shape[0]*0.01))
+        topk_mean = topk_values.mean()
+        text_probs = (1-k)*topk_mean + k*text_probs
+        return text_probs, anomaly_map
+    # ################################################################################
+    # ################################   SPEED   #####################################
+    # ################################################################################
+    num_runs = min(reps, len(test_dataloader))   # [ADDED - SPEED]  < 1000 if the dataset is small
 
     # first - warmup
     norm_num,anom_num = 0,0
-    for i idx, items in enumerate(tqdm(islice(test_dataloader, reps), total=reps)):
+    for idx, items in enumerate(tqdm(islice(test_dataloader, reps), total=reps)):   # [CHANGED] was "for i idx"
         image = items['img'].to(device)
         cls_name = items['cls_name']
         cls_id = items['cls_id']
         gt_mask = items['img_mask']
         gt_mask[gt_mask > 0.5], gt_mask[gt_mask <= 0.5] = 1, 0
-        results[cls_name[0]]['imgs_masks'].append(gt_mask)  # px
-        results[cls_name[0]]['gt_sp'].extend(items['anomaly'].detach().cpu())
 
         if items['anomaly'] == 0:
             norm_num += 1
         else:
             anom_num += 1
 
-        with torch.no_grad():
-            image_features, patch_features,all_cls_tokens,patch_projections = model.encode_image(image, features_list,DPAM_layer=24)
-
-            patch_pojection = patch_projections[3]
-            patch_pojection = average_neighbor(patch_pojection)
-            patch_pojection = patch_pojection / patch_pojection.norm(dim=-1, keepdim=True)
-            patch_f_bia = patch_features[3]
-            patch_f_bia = average_neighbor(patch_f_bia)
-            patch_f_bia = patch_f_bia / patch_f_bia.norm(dim=-1, keepdim=True)
-
-            # Decide whether to use projection
-            use_proj = (model_type != 'mrad-tf')
-
-            seg_logit, patch_f_bia, ori_weight, ft_weight = compute_patch_socre(
-                patch_f_bia, cache_keys_patch, cache_values_patch,
-                device=device,
-                proj=patch_proj if use_proj else None,
-                need_mask=False,
-                patch_projection=patch_pojection,
-                gt_mask=items['img_mask'],
-                is_mradft=(model_type != 'mrad-clip'),
-                use_proj=use_proj
-            )
-            seg_similarity_map = AnomalyCLIP_lib.get_similarity_map(seg_logit, args.image_size)
-
-            # CLIP image-text alignment (only needed for mrad-clip)
-            if model_type == 'mrad-clip':
-                bias = prompt_proj(patch_f_bia[:,0,:], patch_f_bia[:,1,:])
-                prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id=None, bias=bias)
-                text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
-                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-
-            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-            cache_logits, _ = compute_socre(
-                image_features, cache_key, cache_value, device,
-                proj=image_proj if use_proj else None,
-                use_proj=use_proj
-            )
-
-            text_probs = cache_logits
-            text_probs = text_probs[:, 1]
-            anomaly_map_list = []
-
-            for idx, patch_feature in enumerate(patch_projections):
-                if idx >= args.feature_map_layer[3]:
-                    patch_feature = average_neighbor(patch_feature)
-                    patch_feature = patch_feature / patch_feature.norm(dim=-1, keepdim=True)
-
-                    if model_type == 'mrad-clip':
-                        # mrad-clip uses CLIP image-text alignment anomaly_map
-                        similarity = AnomalyCLIP_lib.compute_similarity(patch_feature, text_features)
-                        similarity_map = AnomalyCLIP_lib.get_similarity_map(similarity, args.image_size)
-                        anomaly_map1 = (similarity_map[...,1] + 1 - similarity_map[...,0]) / 2.0
-                        anomaly_map_list.append(anomaly_map1)
-                    else:
-                        # mrad-ft and mrad-tf use seg_similarity_map
-                        anomaly_map2 = seg_similarity_map[...,1]
-                        anomaly_map_list.append(anomaly_map2)
-
-
-            anomaly_map = torch.stack(anomaly_map_list)#[1 518 518]
-            anomaly_map = torch.stack([torch.from_numpy(gaussian_filter(i, sigma = args.sigma)) for i in anomaly_map.detach().cpu()], dim = 0 )
-            
-            anomaly_map = anomaly_map.sum(dim = 0)
-            map_flat = anomaly_map.flatten()
-            topk_values,_ = torch.topk(map_flat, int(map_flat.shape[0]*0.01))
-            topk_mean = topk_values.mean()
-            text_probs = (1-k)*topk_mean + k*text_probs
-            results[cls_name[0]]['pr_sp'].extend(text_probs.detach().cpu())
-            # text_probs = (1-k)*anomaly_map.max() + k*text_probsS
-            results[cls_name[0]]['anomaly_maps'].append(anomaly_map)
-        if args.visulize_bool:
-            visualizer(items['img_path'][0], gt_mask,anomaly_map.detach().cpu().numpy(),save_dir=os.path.join(args.save_path, 'visualization', dataset_name), img_size=args.image_size,data_dir = dataset_dir)
-
-
+        text_probs, anomaly_map = run_iteration(image, gt_mask)
+        # [ADDED - SPEED]  from your code: outputs back to CPU
+        text_probs = text_probs.cpu()
+        # [REMOVED]  results / visualizer lines: they would count these images twice in your metrics
     # next - real
     total_time = 0
     norm_num,anom_num = 0,0
     for idx, items in enumerate(tqdm(islice(test_dataloader, reps), total=reps)):
-        image = items['img'].to(device)
         cls_name = items['cls_name']
         cls_id = items['cls_id']
         gt_mask = items['img_mask']
         gt_mask[gt_mask > 0.5], gt_mask[gt_mask <= 0.5] = 1, 0
-        results[cls_name[0]]['imgs_masks'].append(gt_mask)  # px
-        results[cls_name[0]]['gt_sp'].extend(items['anomaly'].detach().cpu())
 
         if items['anomaly'] == 0:
             norm_num += 1
         else:
             anom_num += 1
 
-        with torch.no_grad():
-            t0 = timeit.default_timer()
-            image_features, patch_features,all_cls_tokens,patch_projections = model.encode_image(image, features_list,DPAM_layer=24)
+        # ================= [CHANGED - SPEED]  timer now starts BEFORE the upload =================
+        t0 = timeit.default_timer()
+        image = items['img'].to(device)
+        # ================= [CHANGED - SPEED]  END ================================================
+        text_probs, anomaly_map = run_iteration(image, gt_mask)
+        # ================= [ADDED - SPEED]  from your code: wait for the GPU =====================
+        text_probs = text_probs.cpu()
+        # ================= [ADDED - SPEED]  END ==================================================
 
-            patch_pojection = patch_projections[3]
-            patch_pojection = average_neighbor(patch_pojection)
-            patch_pojection = patch_pojection / patch_pojection.norm(dim=-1, keepdim=True)
-            patch_f_bia = patch_features[3]
-            patch_f_bia = average_neighbor(patch_f_bia)
-            patch_f_bia = patch_f_bia / patch_f_bia.norm(dim=-1, keepdim=True)
-
-            # Decide whether to use projection
-            use_proj = (model_type != 'mrad-tf')
-
-            seg_logit, patch_f_bia, ori_weight, ft_weight = compute_patch_socre(
-                patch_f_bia, cache_keys_patch, cache_values_patch,
-                device=device,
-                proj=patch_proj if use_proj else None,
-                need_mask=False,
-                patch_projection=patch_pojection,
-                gt_mask=items['img_mask'],
-                is_mradft=(model_type != 'mrad-clip'),
-                use_proj=use_proj
-            )
-            seg_similarity_map = AnomalyCLIP_lib.get_similarity_map(seg_logit, args.image_size)
-
-            # CLIP image-text alignment (only needed for mrad-clip)
-            if model_type == 'mrad-clip':
-                bias = prompt_proj(patch_f_bia[:,0,:], patch_f_bia[:,1,:])
-                prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id=None, bias=bias)
-                text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
-                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-
-            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-            cache_logits, _ = compute_socre(
-                image_features, cache_key, cache_value, device,
-                proj=image_proj if use_proj else None,
-                use_proj=use_proj
-            )
-
-            text_probs = cache_logits
-            text_probs = text_probs[:, 1]
-            anomaly_map_list = []
-
-            for idx, patch_feature in enumerate(patch_projections):
-                if idx >= args.feature_map_layer[3]:
-                    patch_feature = average_neighbor(patch_feature)
-                    patch_feature = patch_feature / patch_feature.norm(dim=-1, keepdim=True)
-
-                    if model_type == 'mrad-clip':
-                        # mrad-clip uses CLIP image-text alignment anomaly_map
-                        similarity = AnomalyCLIP_lib.compute_similarity(patch_feature, text_features)
-                        similarity_map = AnomalyCLIP_lib.get_similarity_map(similarity, args.image_size)
-                        anomaly_map1 = (similarity_map[...,1] + 1 - similarity_map[...,0]) / 2.0
-                        anomaly_map_list.append(anomaly_map1)
-                    else:
-                        # mrad-ft and mrad-tf use seg_similarity_map
-                        anomaly_map2 = seg_similarity_map[...,1]
-                        anomaly_map_list.append(anomaly_map2)
-
-
-            anomaly_map = torch.stack(anomaly_map_list)#[1 518 518]
-            anomaly_map = torch.stack([torch.from_numpy(gaussian_filter(i, sigma = args.sigma)) for i in anomaly_map.detach().cpu()], dim = 0 )
-            
-            anomaly_map = anomaly_map.sum(dim = 0)
-            map_flat = anomaly_map.flatten()
-            topk_values,_ = torch.topk(map_flat, int(map_flat.shape[0]*0.01))
-            topk_mean = topk_values.mean()
-            text_probs = (1-k)*topk_mean + k*text_probs
-
-            t1 = timeit.default_timer()
-            total_time += t1 - t0
-            
-            results[cls_name[0]]['pr_sp'].extend(text_probs.detach().cpu())
-            # text_probs = (1-k)*anomaly_map.max() + k*text_probsS
-            results[cls_name[0]]['anomaly_maps'].append(anomaly_map)
-        if args.visulize_bool:
-            visualizer(items['img_path'][0], gt_mask,anomaly_map.detach().cpu().numpy(),save_dir=os.path.join(args.save_path, 'visualization', dataset_name), img_size=args.image_size,data_dir = dataset_dir)
-
-
+        t1 = timeit.default_timer()
+        total_time += t1 - t0
+        # [REMOVED]  results / visualizer lines, same reason as in the warmup
 
     # * 1000 to get ms
-    ms = total_time * 1000 / reps
+    ms = total_time * 1000 / num_runs     # [CHANGED] was / reps
     print("Speed in ms:", ms)
-    return ms
+    # [REMOVED]  "return ms": it stopped the script before the evaluation
+    # ################################   SPEED END   #################################
+    # ################################################################################
 
-    
-    #----------------------------------------------------------------------------------------------------------------------------------------------------------
 
+    # ################################################################################
+    # ################################################################################
+    # ###############   [ADDED - MEMORY]  mirrors your memory() code   ###############
+    # ################################################################################
+    # ################################################################################
 
+    # first - warmup
+    for idx, items in enumerate(tqdm(islice(test_dataloader, reps), total=reps)):
+        image = items['img'].to(device)       # before the reset, like your memory() code
+        gt_mask = items['img_mask']
+        gt_mask[gt_mask > 0.5], gt_mask[gt_mask <= 0.5] = 1, 0
+        # ========== [ADDED - MEMORY]  from your memory() code: clear + reset ==========
+        torch._C._cuda_clearCublasWorkspaces()
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)   # device added, yours is cuda:1
+        # ========== [ADDED - MEMORY]  END ==============================================
+
+        text_probs, anomaly_map = run_iteration(image, gt_mask)
+
+        # ========== [ADDED - MEMORY]  from your memory() code: clear + reset ==========
+        torch._C._cuda_clearCublasWorkspaces()
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)   # device added, yours is cuda:1
+        # ========== [ADDED - MEMORY]  END ==============================================
+
+    # ========== [ADDED - MEMORY]  from your memory() code: clear + reset ==========
+    torch._C._cuda_clearCublasWorkspaces()
+    gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(device)   # device added, yours is cuda:1
+    # ========== [ADDED - MEMORY]  END ==============================================
+    total_memory = 0
+    # next - real
+    for idx, items in enumerate(tqdm(islice(test_dataloader, reps), total=reps)):
+        image = items['img'].to(device)       # before the reset, like your memory() code
+        gt_mask = items['img_mask']
+        gt_mask[gt_mask > 0.5], gt_mask[gt_mask <= 0.5] = 1, 0
+        # ========== [ADDED - MEMORY]  from your memory() code: clear + reset ==========
+        torch._C._cuda_clearCublasWorkspaces()
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)   # device added, yours is cuda:1
+        # ========== [ADDED - MEMORY]  END ==============================================
+
+        text_probs, anomaly_map = run_iteration(image, gt_mask)
+        # ========== [ADDED - MEMORY]  from your memory() code: read the peak ===========
+        total_memory += torch.cuda.max_memory_reserved(device)
+        # ========== [ADDED - MEMORY]  END ==============================================
+        # ========== [ADDED - MEMORY]  from your memory() code: clear + reset ==========
+        torch._C._cuda_clearCublasWorkspaces()
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats(device)   # device added, yours is cuda:1
+        # ========== [ADDED - MEMORY]  END ==============================================
+    # MB -> 10**6 bytes, then "reps" runs
+    mbs = total_memory / (10**6) / num_runs
+    print("Memory in MB:", mbs)
+    # ########################   [ADDED - MEMORY]  END   #############################
+    # ################################################################################
     start = time.time()
     norm_num,anom_num = 0,0
+    # [ADDED - EXPORT]  one row per test image
+    export_rows = []
     for idx, items in enumerate(tqdm(test_dataloader)):
         image = items['img'].to(device)
         cls_name = items['cls_name']
@@ -335,81 +330,40 @@ def test(args):
         else:
             anom_num += 1
 
-        with torch.no_grad():
-            image_features, patch_features,all_cls_tokens,patch_projections = model.encode_image(image, features_list,DPAM_layer=24)
-
-            patch_pojection = patch_projections[3]
-            patch_pojection = average_neighbor(patch_pojection)
-            patch_pojection = patch_pojection / patch_pojection.norm(dim=-1, keepdim=True)
-            patch_f_bia = patch_features[3]
-            patch_f_bia = average_neighbor(patch_f_bia)
-            patch_f_bia = patch_f_bia / patch_f_bia.norm(dim=-1, keepdim=True)
-
-            # Decide whether to use projection
-            use_proj = (model_type != 'mrad-tf')
-
-            seg_logit, patch_f_bia, ori_weight, ft_weight = compute_patch_socre(
-                patch_f_bia, cache_keys_patch, cache_values_patch,
-                device=device,
-                proj=patch_proj if use_proj else None,
-                need_mask=False,
-                patch_projection=patch_pojection,
-                gt_mask=items['img_mask'],
-                is_mradft=(model_type != 'mrad-clip'),
-                use_proj=use_proj
-            )
-            seg_similarity_map = AnomalyCLIP_lib.get_similarity_map(seg_logit, args.image_size)
-
-            # CLIP image-text alignment (only needed for mrad-clip)
-            if model_type == 'mrad-clip':
-                bias = prompt_proj(patch_f_bia[:,0,:], patch_f_bia[:,1,:])
-                prompts, tokenized_prompts, compound_prompts_text = prompt_learner(cls_id=None, bias=bias)
-                text_features = model.encode_text_learn(prompts, tokenized_prompts, compound_prompts_text).float()
-                text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-
-            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-            cache_logits, _ = compute_socre(
-                image_features, cache_key, cache_value, device,
-                proj=image_proj if use_proj else None,
-                use_proj=use_proj
-            )
-
-            text_probs = cache_logits
-            text_probs = text_probs[:, 1]
-            anomaly_map_list = []
-
-            for idx, patch_feature in enumerate(patch_projections):
-                if idx >= args.feature_map_layer[3]:
-                    patch_feature = average_neighbor(patch_feature)
-                    patch_feature = patch_feature / patch_feature.norm(dim=-1, keepdim=True)
-
-                    if model_type == 'mrad-clip':
-                        # mrad-clip uses CLIP image-text alignment anomaly_map
-                        similarity = AnomalyCLIP_lib.compute_similarity(patch_feature, text_features)
-                        similarity_map = AnomalyCLIP_lib.get_similarity_map(similarity, args.image_size)
-                        anomaly_map1 = (similarity_map[...,1] + 1 - similarity_map[...,0]) / 2.0
-                        anomaly_map_list.append(anomaly_map1)
-                    else:
-                        # mrad-ft and mrad-tf use seg_similarity_map
-                        anomaly_map2 = seg_similarity_map[...,1]
-                        anomaly_map_list.append(anomaly_map2)
-
-
-            anomaly_map = torch.stack(anomaly_map_list)#[1 518 518]
-            anomaly_map = torch.stack([torch.from_numpy(gaussian_filter(i, sigma = args.sigma)) for i in anomaly_map.detach().cpu()], dim = 0 )
-            
-            anomaly_map = anomaly_map.sum(dim = 0)
-            map_flat = anomaly_map.flatten()
-            topk_values,_ = torch.topk(map_flat, int(map_flat.shape[0]*0.01))
-            topk_mean = topk_values.mean()
-            text_probs = (1-k)*topk_mean + k*text_probs
-            results[cls_name[0]]['pr_sp'].extend(text_probs.detach().cpu())
-            # text_probs = (1-k)*anomaly_map.max() + k*text_probsS
-            results[cls_name[0]]['anomaly_maps'].append(anomaly_map)
+        # [CHANGED]  the pipeline that was here is now run_iteration()
+        text_probs, anomaly_map = run_iteration(image, gt_mask)
+        results[cls_name[0]]['pr_sp'].extend(text_probs.detach().cpu())
+        # text_probs = (1-k)*anomaly_map.max() + k*text_probsS
+        results[cls_name[0]]['anomaly_maps'].append(anomaly_map)
+        # ############################################################################
+        # ############   [ADDED - EXPORT]  collect prediction + ground truth   #######
+        # ############################################################################
+        export_rows.append({
+            "category": cls_name[0],
+            "image_path": items['img_path'][0],
+            "gt_label": int(items['anomaly'].item()),       # 0 = good, 1 = defective
+            "pred_score": float(text_probs.item()),         # the same score used for image AUROC
+        })
+        # #######################   [ADDED - EXPORT]  END   ##########################
         if args.visulize_bool:
             visualizer(items['img_path'][0], gt_mask,anomaly_map.detach().cpu().numpy(),save_dir=os.path.join(args.save_path, 'visualization', dataset_name), img_size=args.image_size,data_dir = dataset_dir)
     end = time.time()
     print(f"time cost:{end-start}")
+    # ################################################################################
+    # ################################################################################
+    # ###############   [ADDED - EXPORT]  write image-level results   ################
+    # ################################################################################
+    # ################################################################################
+    # Written before the metrics below, so you keep it even if a metric crashes
+    os.makedirs(args.save_path, exist_ok=True)
+    export_path = os.path.join(args.save_path, f"image_level_results_{dataset_name}_{model_type}.csv")
+    with open(export_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=["category", "image_path", "gt_label", "pred_score"])
+        writer.writeheader()
+        writer.writerows(export_rows)
+    logger.info("Image-level results (%d images) saved to %s", len(export_rows), export_path)
+    # ########################   [ADDED - EXPORT]  END   #############################
+    # ################################################################################
     table_ls = []
     image_auroc_list = []
     image_ap_list = []
